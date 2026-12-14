@@ -930,7 +930,9 @@ function rebuild_latent_index!(idx::LatentIndex, model, ps, st, X;
             chunk_scores_view = view(chunk_scores, 1:nc, 1:nc)
             Distances.pairwise!(CosineDist(), chunk_scores_view, chunk_emb_view; dims=2)
             # fill candidate_ids and dist_matrix columns for each member of this chunk
-            for (li, j) in enumerate(chunk)
+            # Each query j owns column j of candidate_ids / dist_matrix, so the fill is thread-safe (start julia with -t N)
+            Threads.@threads for li in 1:nc
+                j = chunk[li]
                 cands = view(candidate_ids, :, j)
                 cands[1:nc] .= chunk
                 # pad short last chunk by wrapping within the same chunk
@@ -982,14 +984,19 @@ function build_ensemble_targets(X, idx::LatentIndex, batch_indices::AbstractVect
     X_cpu = Float32.(flatten_batch(X))
     T = size(X_cpu, 1)
     targets = Matrix{Float32}(undef, T, length(batch_indices))
-    @inbounds for (b, i_raw) in enumerate(batch_indices)
-        nbrs = idx.neighbor_ids[1:Mnn, Int(i_raw)]
-        col = view(targets, :, b)
-        fill!(col, 0f0)
-        for j in nbrs
-            col .+= view(X_cpu, :, j)
+    # Every window writes only its own column and sums its neighbours in the same order as the serial loop, so the
+    # result is bit-identical; Threads.@threads uses all Julia threads (start julia with -t N).
+    bidx = collect(Int, batch_indices)
+    Threads.@threads for b in eachindex(bidx)
+        @inbounds begin
+            nbrs = view(idx.neighbor_ids, 1:Mnn, bidx[b])
+            col = view(targets, :, b)
+            fill!(col, 0f0)
+            for j in nbrs
+                col .+= view(X_cpu, :, j)
+            end
+            col ./= Float32(Mnn)
         end
-        col ./= Float32(Mnn)
     end
     return targets
 end
