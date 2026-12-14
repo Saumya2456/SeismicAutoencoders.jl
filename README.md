@@ -191,6 +191,35 @@ symvqvae train CCC-OVY --data-dir vqvae/test_data --nepoch 10 --verbose
 # Read epoch_time_s from the "Epoch timing breakdown" log lines (skip epoch 1)
 ```
 
+### Speeding up training of large pairs
+
+For pairs with many windows, nearly all of an epoch is spent in the latent-index rebuild (embedding,
+nearest-neighbour search and the neighbour-averaged target cache), which runs about
+`steps_per_epoch / --index-refresh-every` times per epoch. Two options speed this up. Neither changes
+the model, the data or the hyperparameters.
+
+1. **Threads.** The target cache and the neighbour-search fill are multi-threaded. Start Julia with
+   `-t N`, for example `julia -t 8 --project=. vqvae/symvqvae.jl train ...`. With one thread (the
+   default) the code behaves as before.
+2. **GPU neighbour search (opt-in).** Set `SYMVQVAE_GPU_KNN=1` to run the neighbour search and the
+   target cache on the GPU in a separate Python/PyTorch process (`vqvae/gpu_knn_worker.py`, own CUDA
+   context, data exchanged through `/dev/shm`). It uses the same chunked algorithm and the same random
+   permutation as the CPU code. Needs `python3` with `torch` (CUDA) and `numpy`; set
+   `SYMVQVAE_GPU_PYTHON` to use another interpreter. The worker needs under 1 GB of GPU memory next to
+   the Reactant/XLA process. It is off by default.
+
+```bash
+export SYMVQVAE_GPU_KNN=1
+julia -t 8 --project=. vqvae/symvqvae.jl train PAIR --data-dir /path/to/data ...
+```
+
+Measured on one mid-size real pair (50 epochs): the epoch time fell from 127 s to 16.5 s. On a
+QIZ_NNA-sized benchmark one rebuild takes 7.4 s on one core, 2.2 s with 16 threads and about 0.09 s
+with the GPU worker. On random data the GPU neighbour lists match the CPU ones exactly, and a 50-epoch
+run on a small pair ended at the same loss (objective 0.973 against 0.971, test MSE 1.02 in both).
+Training is not bit-reproducible between runs even with a fixed seed, so compare final loss ranges
+rather than exact values.
+
 ---
 
 ## Test data

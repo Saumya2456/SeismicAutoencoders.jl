@@ -852,6 +852,34 @@ function _l2_normalize_columns!(X::AbstractMatrix{Float32})
 end
 
 # ╔═╡ b1e8b57a-0fa3-492a-a3a1-036423f41373
+# Optional GPU nearest-neighbour search + target cache. Off by default; enable with SYMVQVAE_GPU_KNN=1.
+# The work runs in a separate Python/PyTorch process (vqvae/gpu_knn_worker.py, own CUDA context, so it does not
+# clash with Reactant/XLA). SYMVQVAE_GPU_PYTHON selects the Python executable (default python3; needs torch + numpy).
+const GPU_KNN_WORKER = Ref{Any}(nothing)      # (process, shared dir, objectid of the training data sent)
+const GPU_TARGETS = Ref{Any}(nothing)         # (targets, Mnn, N) computed by the last GPU rebuild, consumed by build_ensemble_targets
+gpu_knn_enabled() = get(ENV, "SYMVQVAE_GPU_KNN", "0") == "1"
+function gpu_knn_call!(Xid, X_cpu::Matrix{Float32}, embeddings::Matrix{Float32}, perm::Vector{Int}, Mnn::Int, chunk_size::Int)
+    w = GPU_KNN_WORKER[]
+    if w === nothing
+        dir = isdir("/dev/shm") ? mktempdir("/dev/shm") : mktempdir()
+        script = joinpath(@__DIR__, "gpu_knn_worker.py")
+        proc = open(pipeline(Cmd([get(ENV, "SYMVQVAE_GPU_PYTHON", "python3"), script]); stderr=stderr), "r+")
+        w = (proc=proc, dir=dir, xid=Ref(UInt(0)))
+        GPU_KNN_WORKER[] = w
+        atexit(() -> (try; println(w.proc, "QUIT"); flush(w.proc); catch; end; try; rm(w.dir; recursive=true, force=true); catch; end))
+    end
+    ask(cmd) = (println(w.proc, cmd); flush(w.proc); l = readline(w.proc); startswith(l, "OK") || error("GPU worker failed: $l"))
+    T, N = size(X_cpu)
+    if w.xid[] != objectid(Xid)
+        write(joinpath(w.dir, "x.bin"), X_cpu); ask("X $(joinpath(w.dir, "x.bin")) $T $N"); w.xid[] = objectid(Xid)
+    end
+    write(joinpath(w.dir, "emb.bin"), embeddings); write(joinpath(w.dir, "perm.bin"), perm)
+    ask("KNN $(joinpath(w.dir, "emb.bin")) $(size(embeddings, 1)) $N $Mnn $chunk_size $(joinpath(w.dir, "perm.bin")) $(joinpath(w.dir, "ids.bin")) $(joinpath(w.dir, "tg.bin"))")
+    ids = Matrix{Int32}(undef, Mnn, N); read!(joinpath(w.dir, "ids.bin"), ids)
+    tg = Matrix{Float32}(undef, T, N); read!(joinpath(w.dir, "tg.bin"), tg)
+    return Int.(ids), tg
+end
+
 function rebuild_latent_index!(idx::LatentIndex, model, ps, st, X;
     Mnn::Int=idx.Mnn, device=identity, cdev=default_cdev(), encode_compiled=nothing,
     knn_search_chunk_size_fraction::Float64=1.0, n_compiled::Union{Nothing,Int}=nothing)
@@ -900,6 +928,15 @@ function rebuild_latent_index!(idx::LatentIndex, model, ps, st, X;
     normalize_start = time()
     _l2_normalize_columns!(embeddings)
     normalize_time = time() - normalize_start
+    if gpu_knn_enabled() && approximate
+        gpu_perm = MLUtils.randperm(N)          # same random permutation call as the CPU path
+        gpu_ids, gpu_tg = gpu_knn_call!(X, X_cpu, embeddings, gpu_perm, Mnn, chunk_size)
+        GPU_TARGETS[] = (gpu_tg, Mnn, N)
+        idx.embeddings = embeddings
+        idx.neighbor_ids = gpu_ids
+        idx.Mnn = Mnn
+        return idx
+    end
     knn_start = time()
     nthreads = Threads.nthreads() + 1
     neighbor_ids = Matrix{Int}(undef, Mnn, N)
@@ -981,6 +1018,11 @@ end
 # ╔═╡ 2f88be66-ffea-4d0e-8ea5-65a39b7d10db
 function build_ensemble_targets(X, idx::LatentIndex, batch_indices::AbstractVector{<:Integer};
     Mnn::Int=idx.Mnn)
+    gt = GPU_TARGETS[]
+    if gt !== nothing && gt[2] == Mnn && length(batch_indices) == gt[3] && batch_indices == 1:gt[3]
+        GPU_TARGETS[] = nothing                  # targets of this rebuild were computed on the GPU
+        return gt[1]
+    end
     X_cpu = Float32.(flatten_batch(X))
     T = size(X_cpu, 1)
     targets = Matrix{Float32}(undef, T, length(batch_indices))
